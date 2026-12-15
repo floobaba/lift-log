@@ -213,7 +213,7 @@ function toast(msg) {
 }
 
 /* ---------------- SVG pieces (from the approved mockups) ---------------- */
-const PL = { lb: [45, 35, 25, 15, 10, 5, 2.5], kg: [25, 20, 15, 10, 5, 2.5, 1.25] };
+const PL = { lb: [55, 45, 35, 25, 15, 10, 5, 2.5], kg: [25, 20, 15, 10, 5, 2.5, 1.25] };
 const DIA = { lb: { 55: 64, 45: 64, 35: 57, 25: 47, 15: 40, 10: 34, 5: 26, 2.5: 20 }, kg: { 25: 64, 20: 64, 15: 57, 10: 47, 5: 34, 2.5: 26, 1.25: 20 } };
 const TH = { lb: { 55: 7, 45: 6, 35: 5.5, 25: 5, 15: 4.5, 10: 4, 5: 3.5, 2.5: 3 }, kg: { 25: 7, 20: 6, 15: 5.5, 10: 5, 5: 4, 2.5: 3.5, 1.25: 3 } };
 function plateCol(n, u) {
@@ -222,9 +222,15 @@ function plateCol(n, u) {
   const k = u === 'kg' ? n : n * LB;
   return k >= 24 ? '#D63A3A' : k >= 19 ? '#2F6FE0' : k >= 14 ? '#E8C02E' : k >= 9 ? '#2FA45A' : '#E9EAEE';
 }
-function barSvg(id, w, eq, u, done, go) {
-  let side = w == null ? 0 : Math.max(0, (w - base(eq, u)) / 2);
-  const pl = []; for (const n of PL[u]) while (side >= n - 0.001 && pl.length < 5) { pl.push(n); side -= n; }
+/* Plates on one side of the bar: the plates he actually loaded (s.pl) when they still add up to the weight, else a best guess. */
+function greedyPlates(side, u) { const pl = []; for (const n of PL[u]) while (side >= n - 0.001) { pl.push(n); side -= n; } return pl; }
+function sidePlates(s, eq, u) {
+  const w = num(s.w); const side = w == null ? 0 : Math.max(0, (w - base(eq, u)) / 2);
+  if (Array.isArray(s.pl) && s.pl.length && Math.abs(s.pl.reduce((a, b) => a + b, 0) - side) < 0.01) return s.pl.slice();
+  return greedyPlates(side, u);
+}
+function barSvg(id, s, eq, u, done, go) {
+  const pl = sidePlates(s, eq, u).slice(0, 6);
   let xl = 82, xr = 258, plates = '';
   if (done) pl.forEach((n, k) => {
     const t = TH[u][n], h = DIA[u][n], y = 35 - h / 2, col = plateCol(n, u), sw = Math.max(1.2, t * 0.32), dl = 'animation-delay:' + (k * 0.07) + 's';
@@ -347,7 +353,7 @@ function setRow(e, i, look, slot) {
 <div style="padding-top:6px;text-align:right">${rBtn(26)}<div class="tiny">Reps</div></div></div>`;
   }
   const bar = look === 'bar';
-  const svg = bar ? barSvg(id, w, e.eq, u, s.done, go) : rackSvg(id, w, u, s.done, go);
+  const svg = bar ? barSvg(id, s, e.eq, u, s.done, go) : rackSvg(id, w, u, s.done, go);
   return `<div class="setbox" style="border:1px solid ${s.done ? 'rgba(255,255,255,0.35)' : '#3E4148'};background:${bar ? 'linear-gradient(180deg,#2C2E33,#222428)' : 'linear-gradient(180deg,#1C1D21,#151619)'};box-shadow:inset 0 1px 0 rgba(255,255,255,${bar ? 0.1 : 0.06})">
 <span aria-hidden="true" class="setnum" style="color:${numFg}">SET ${i + 1}</span>
 <button class="tapzone" data-act="toggle" data-i="${i}" aria-label="${bar ? (s.done ? 'Unload bar, mark set not done' : 'Load bar, mark set done') : (s.done ? 'Lift dumbbells, mark set not done' : 'Rack dumbbells, mark set done')}">${svg}<span aria-hidden="true" class="hint" style="opacity:${s.done ? 0 : 1}">${bar ? 'TAP TO LOAD' : 'TAP TO RACK'}</span></button>
@@ -484,10 +490,12 @@ function weightSheet() {
     const steps = u === 'kg' ? [1.25, 2.5, 5, 7.5, 10] : [2.5, 5, 10, 15, 20]; const ub = u === 'kg' ? 2.5 : 5;
     incs = steps.map((n) => `<button class="inc press" data-hold="addW" data-n="${n}" aria-label="${ui.neg ? 'Remove' : 'Add'} ${n} ${u}"><div style="flex:1;display:flex;align-items:center;justify-content:center">${stackIcon(n / ub)}</div><span>${ui.neg ? '−' : '+'}${n}</span></button>`).join('');
   }
-  const sub = isBarEq(eq) ? (eq === 'smith' ? 'Smith bar ' : 'Bar ') + fmt(b0) + ' + ' + fmt(Math.max(0, (cur - b0) / 2)) + ' per side · plates add in pairs' : eq === 'dumbbell' ? 'Per dumbbell · centred on your usual' : eq === 'bw' ? 'Added weight on top of bodyweight' : 'Stack or pin weight';
+  const sideList = isBarEq(eq) ? sidePlates(e.sets[i], eq, u) : [];
+  const sub = isBarEq(eq) ? (eq === 'smith' ? 'Smith bar ' : 'Bar ') + fmt(b0) + (sideList.length ? ' + ' + sideList.map(fmt).join(', ') + ' each side' : ', no plates') + ' · plates go on and off in pairs' : eq === 'dumbbell' ? 'Per dumbbell · centred on your usual' : eq === 'bw' ? 'Added weight on top of bodyweight' : 'Stack or pin weight';
   const eqs = ['barbell', 'dumbbell', 'smith', 'cuff', 'cable', 'machine'];
   return `<div class="between" style="padding:0 4px;align-items:center"><div style="display:flex;flex-direction:column;min-width:0"><span class="small" style="font-size:12px;color:rgba(245,246,250,0.6)">Set ${i + 1} · weight (${u})</span><span class="bignum">${e.sets[i].w !== '' ? esc(e.sets[i].w) : '0'}</span><span style="font-size:12px;color:rgba(245,246,250,0.6)">${esc(sub)}</span></div>
 <div class="row" style="gap:6px;flex:none"><button class="pill ghost press" data-act="clearW" style="padding:0 12px;font-size:13px">Clear</button>${kind !== 'db' ? `<button class="pill ghost press" data-act="sign" aria-label="Switch between adding and removing" style="min-width:48px;padding:0;font-size:15px;font-weight:700;${ui.neg ? 'background:rgba(255,80,80,0.3)' : ''}">${ui.neg ? '−' : '+'}</button>` : ''}<button class="pill orange press" data-act="close" style="padding:0 18px;font-size:15px">Done</button></div></div>
+${kind === 'plate' ? `<div style="margin:-2px 0 -4px">${barSvg('sh', e.sets[i], eq, u, true, false)}</div>` : ''}
 <div class="incrow" style="justify-content:${kind === 'plate' ? 'flex-start' : 'space-between'}">${incs}</div>
 ${eq === 'bw' ? '' : `<div class="eqgrid">${eqs.map((k) => `<button class="eqbtn press${eq === k ? ' on' : ''}" data-act="eq" data-eq="${k}">${EQ_ICONS[k][1]}<span>${EQ_ICONS[k][0]}</span></button>`).join('')}</div>`}`;
 }
@@ -579,8 +587,9 @@ function openSheet(ed) { ui.edit = ed; ui.neg = false; render(); }
 /* ---------------- Actions ---------------- */
 function setW(slotId, i, v) {
   const e = entryFor(slotId); const old = e.sets[i].w;
-  e.sets[i].w = v;
-  for (let j = i + 1; j < e.sets.length; j++) if (!e.sets[j].done && (e.sets[j].w === old || e.sets[j].w === '')) e.sets[j].w = v;
+  const pl = arguments[3] || null;
+  e.sets[i].w = v; e.sets[i].pl = pl;
+  for (let j = i + 1; j < e.sets.length; j++) if (!e.sets[j].done && (e.sets[j].w === old || e.sets[j].w === '')) { e.sets[j].w = v; e.sets[j].pl = pl ? pl.slice() : null; }
   save();
 }
 const A = {
@@ -669,7 +678,24 @@ const A = {
   doImport: () => { const d = ui.edit.data; const b = defaults(); S = Object.assign(b, d, { settings: Object.assign(b.settings, d.settings || {}) }); save(); ui.edit = null; go('home'); toast('Backup restored'); },
 };
 const HOLD = {
-  addW: (n) => { const e = entryFor(ui.edit.slotId); const cur = num(e.sets[ui.edit.i].w) || 0; const b = base(e.eq, unit()); setW(ui.edit.slotId, ui.edit.i, fmt(Math.max(b, cur + (ui.neg ? -n : n)))); },
+  addW: (n) => {
+    const e = entryFor(ui.edit.slotId); const s = e.sets[ui.edit.i]; const u = unit(); const cur = num(s.w) || 0; const b = base(e.eq, u);
+    if (!isBarEq(e.eq)) { setW(ui.edit.slotId, ui.edit.i, fmt(Math.max(b, cur + (ui.neg ? -n : n)))); return; }
+    // Bar: n is the pair, so one plate of n/2 goes on or comes off each side.
+    const p = n / 2; let pl = sidePlates(s, e.eq, u);
+    if (!ui.neg) pl.push(p);
+    else {
+      let k = pl.lastIndexOf(p);
+      if (k < 0) { // that plate isn't on the bar: take the same weight off each side
+        const have = pl.reduce((a, c) => a + c, 0);
+        if (have < p - 0.001) { toast(have ? 'Only ' + fmt(have) + ' ' + u + ' on each side' : 'No plates on the bar'); return; }
+        pl = greedyPlates(have - p, u);
+      } else pl.splice(k, 1);
+    }
+    pl.sort((x, y) => y - x);
+    const side = pl.reduce((a, c) => a + c, 0);
+    setW(ui.edit.slotId, ui.edit.i, fmt(b + side * 2), pl);
+  },
   addR: (n) => { const s = entryFor(ui.edit.slotId).sets[ui.edit.i]; s.r = String(Math.max(0, (parseInt(s.r, 10) || 0) + n)); save(); },
   addBw: (n) => { ui.edit.val = Math.max(0, Math.round((ui.edit.val + n) * 10) / 10); },
   rest: (n) => {
@@ -717,5 +743,10 @@ document.addEventListener('change', (ev) => {
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { tick(); if (ui.route === 'workout') render(); } });
 
 render();
-if ('serviceWorker' in navigator) window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+if ('serviceWorker' in navigator) {
+  // When a new version installs, reload once so the home-screen app picks up fixes right away.
+  const hadController = !!navigator.serviceWorker.controller; let reloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController && !reloaded) { reloaded = true; location.reload(); } });
+  window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').then((r) => r.update()).catch(() => {}));
+}
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
