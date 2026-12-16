@@ -1,5 +1,5 @@
 // Offline cache for the lift log. Bump VERSION when files change.
-const VERSION = 'liftlog-v2';
+const VERSION = 'liftlog-v3';
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'fonts/inter.woff2', 'fonts/oswald.woff2', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png'];
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(VERSION).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));

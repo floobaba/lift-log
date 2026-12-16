@@ -45,17 +45,35 @@ const varById = (id) => { for (const k in SLOTS) { const v = SLOTS[k].vars.find(
 
 /* ---------------- Store ---------------- */
 function defaults() {
-  return { v: 1, settings: { unit: 'lb', smith: { lb: 20, kg: 9 }, rest: {}, eq: {}, slotVar: {}, cut: { on: false, start: '' } }, rot: 0, sessions: [], bw: [], active: null };
+  return { v: 1, settings: { unit: 'lb', smithLb: 20, rest: {}, eq: {}, slotVar: {}, cut: { on: false, start: '' } }, rot: 0, sessions: [], bw: [], active: null };
 }
+/* Checks saved data and brings older saves up to date. Returns null when it isn't lift log data. */
+function normalize(d) {
+  if (!d || typeof d !== 'object' || d.v !== 1) return null;
+  if (d.sessions != null && !Array.isArray(d.sessions)) return null;
+  if (d.bw != null && !Array.isArray(d.bw)) return null;
+  const b = defaults(); const st = Object.assign(b.settings, d.settings && typeof d.settings === 'object' ? d.settings : {});
+  if (st.smith && typeof st.smith === 'object') { // older saves kept a separate smith weight per unit
+    const lb = +st.smith.lb, kg = +st.smith.kg;
+    st.smithLb = lb > 0 && lb !== 20 ? lb : kg > 0 && kg !== 9 ? Math.round(kg / LB * 2) / 2 : 20;
+  }
+  delete st.smith;
+  return Object.assign(b, d, { settings: st });
+}
+let noSave = false; let loadNote = '';
 function load() {
-  try {
-    const d = JSON.parse(localStorage.getItem(KEY));
-    if (d && d.v === 1) { const b = defaults(); return Object.assign(b, d, { settings: Object.assign(b.settings, d.settings || {}) }); }
-  } catch (e) { /* fall through */ }
+  let raw = null;
+  try { raw = localStorage.getItem(KEY); } catch (e) { return defaults(); }
+  if (raw == null) return defaults();
+  let d = null; try { d = normalize(JSON.parse(raw)); } catch (e) { d = null; }
+  if (d) return d;
+  // The saved data can't be read. Keep a copy instead of writing over it.
+  try { localStorage.setItem(KEY + '.unreadable.' + Date.now(), raw); loadNote = 'Your saved data could not be read. A copy was kept on this phone.'; }
+  catch (e) { noSave = true; loadNote = 'Your saved data could not be read, so nothing new will be saved over it.'; }
   return defaults();
 }
 let S = load();
-function save() { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { toast('Could not save: storage full'); } }
+function save() { if (noSave) return; try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { toast('Could not save: storage full'); } }
 
 const ui = { route: S.active ? 'workout' : 'home', edit: null, neg: false, anim: null, slide: null, enter: true, progVar: null, prev: null };
 
@@ -69,7 +87,10 @@ const dateStr = (ts) => new Date(ts).toLocaleDateString(undefined, { month: 'sho
 const clockStr = (s) => Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
 const isBarEq = (eq) => eq === 'barbell' || eq === 'smith';
 
-function base(eq, u) { if (eq === 'barbell') return u === 'kg' ? 20 : 45; if (eq === 'smith') return +S.settings.smith[u] || 0; return 0; }
+function smithBase(u) { const lb = Math.max(0, +S.settings.smithLb || 0); return u === 'kg' ? Math.round(lb * LB * 2) / 2 : Math.round(lb * 2) / 2; }
+function base(eq, u) { if (eq === 'barbell') return u === 'kg' ? 20 : 45; if (eq === 'smith') return smithBase(u); return 0; }
+/* The unit a set is in: a logged set keeps the unit it was logged in. */
+const uOf = (s) => s.u || unit();
 function stepOf(eq, u) { if (isBarEq(eq) || eq === 'dumbbell') return u === 'kg' ? 2.5 : 5; return u === 'kg' ? 1.25 : 2.5; }
 function roundEq(v, eq, u) {
   const st = stepOf(eq, u);
@@ -106,7 +127,7 @@ function slotStatus(slotId) {
 }
 function suggestion(slot, varId, eq) {
   const l = lastOf(varId); if (!l) return null;
-  if (l.sets.length < slot.sets || !l.sets.every((s) => (s.r || 0) >= slot.range[1])) return null;
+  if (l.sets.length < slot.sets || !l.sets.every((s) => !s.a && (s.r || 0) >= slot.range[1])) return null;
   const u = unit();
   const top = Math.max(...l.sets.map((s) => toU(s.w || 0, s.u, u, eq)));
   return roundEq(top + (u === 'kg' ? 2.5 : 5), eq, u);
@@ -166,7 +187,7 @@ function saveActive() {
   const entries = [];
   for (const sid of dayById(a.dayId).slots) {
     const e = a.entries[sid]; if (!e) continue;
-    const sets = e.sets.filter((s) => s.done).map((s) => ({ w: num(s.w) || 0, u: unit(), r: parseInt(s.r, 10) || 0 }));
+    const sets = e.sets.filter((s) => s.done).map((s) => { const o = { w: num(s.w) || 0, u: uOf(s), r: parseInt(s.r, 10) || 0 }; if (s.ar) o.a = 1; return o; });
     if (sets.length) entries.push({ slotId: sid, varId: e.varId, eq: e.eq, sets });
   }
   const di = DAYS.findIndex((d) => d.id === a.dayId);
@@ -176,19 +197,29 @@ function saveActive() {
 }
 
 /* ---------------- Rest timer and sound ---------------- */
-let actx = null;
+let actx = null; let primed = false;
+/* iPhones only let a page make sound after a real tap (touchend or click), so the sound is switched on then and kept awake. */
 function unlockAudio() {
-  try { if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)(); if (actx.state === 'suspended') actx.resume(); } catch (e) { actx = null; }
+  try {
+    if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
+    if (actx.state !== 'running') actx.resume();
+    if (!primed) { // a silent blip during the tap is what unlocks sound on iOS
+      const b = actx.createBuffer(1, 1, 22050); const src = actx.createBufferSource(); src.buffer = b; src.connect(actx.destination); src.start(0); primed = true;
+    }
+  } catch (e) { actx = null; }
+}
+function tones() {
+  const t = actx.currentTime + 0.05;
+  [0, 0.25, 0.5, 1.1, 1.35, 1.6].forEach((d) => {
+    const o = actx.createOscillator(); const g = actx.createGain(); o.type = 'square'; o.frequency.value = 1046;
+    g.gain.setValueAtTime(0.0001, t + d); g.gain.exponentialRampToValueAtTime(0.5, t + d + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + d + 0.2);
+    o.connect(g); g.connect(actx.destination); o.start(t + d); o.stop(t + d + 0.22);
+  });
 }
 function beep() {
-  if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+  try { if (navigator.vibrate) navigator.vibrate([300, 120, 300, 120, 300]); } catch (e) { /* not on iPhone */ }
   if (!actx) return;
-  const t = actx.currentTime;
-  [0, 0.22, 0.44].forEach((d) => {
-    const o = actx.createOscillator(); const g = actx.createGain(); o.frequency.value = 880;
-    g.gain.setValueAtTime(0.0001, t + d); g.gain.exponentialRampToValueAtTime(0.35, t + d + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + d + 0.17);
-    o.connect(g); g.connect(actx.destination); o.start(t + d); o.stop(t + d + 0.2);
-  });
+  try { if (actx.state === 'running') tones(); else actx.resume().then(tones).catch(() => {}); } catch (e) { /* no sound */ }
 }
 function startRest(slotId) { const t = restFor(slotId); S.active.rest = { slotId, end: Date.now() + t * 1000, total: t, alerted: false }; }
 function restRemaining() { const r = S.active && S.active.rest; if (!r) return null; return Math.max(0, Math.ceil((r.end - Date.now()) / 1000)); }
@@ -335,7 +366,7 @@ function flagList() {
 const volumeReady = () => S.sessions.length > 0 && Date.now() - S.sessions[0].date >= 6 * DAY_MS;
 
 function setRow(e, i, look, slot) {
-  const s = e.sets[i]; const u = unit(); const w = num(s.w);
+  const s = e.sets[i]; const u = uOf(s); const w = num(s.w);
   const go = ui.anim && ui.anim.slotId === e.slotId && ui.anim.i === i;
   const ed = ui.edit && ui.edit.slotId === e.slotId && ui.edit.i === i ? ui.edit.kind : '';
   const lr = lastReps(e, i);
@@ -458,7 +489,7 @@ function settingsPage() {
   return `<div class="page">
 <div class="between"><button class="iconbtn press" data-act="go" data-to="home" aria-label="Home">${CHEV_L}</button><h2>Settings</h2><span style="width:40px"></span></div>
 <div class="gl card rise between"><div><div style="font-weight:600">Units</div><div class="dim small">Weights convert and round to real plates, dumbbells and stack steps.</div></div>${seg('unit', ['lb', 'kg'], u === 'kg' ? 1 : 0, false, 'unit')}</div>
-<div class="gl card rise between"><div><div style="font-weight:600">Smith bar weight</div><div class="dim small">Counted in every smith lift.</div></div><div class="row"><button class="iconbtn press" data-act="smith" data-d="-1" aria-label="Less">−</button><span class="osw" style="font-size:22px;font-weight:600;min-width:64px;text-align:center">${fmt(s.smith[u])} ${u}</span><button class="iconbtn press" data-act="smith" data-d="1" aria-label="More">+</button></div></div>
+<div class="gl card rise between"><div><div style="font-weight:600">Smith bar weight</div><div class="dim small">Counted in every smith lift.</div></div><div class="row"><button class="iconbtn press" data-act="smith" data-d="-1" aria-label="Less">−</button><span class="osw" style="font-size:22px;font-weight:600;min-width:64px;text-align:center">${fmt(smithBase(u))} ${u}</span><button class="iconbtn press" data-act="smith" data-d="1" aria-label="More">+</button></div></div>
 <div class="gl card rise2" style="display:flex;flex-direction:column;gap:12px"><div class="between"><div><div style="font-weight:600">Cut mode</div><div class="dim small">Flags lifts whose est. 1RM drops 5% or more from before the cut.</div></div><button class="switch${s.cut.on ? ' on' : ''}" data-act="cut" aria-label="Cut mode" aria-pressed="${s.cut.on}"></button></div>${s.cut.on ? `<div class="between"><span class="muted small">Cut started</span><input type="date" data-change="cutStart" value="${esc(s.cut.start || '')}"></div>` : ''}</div>
 <div class="gl card rise2" style="display:flex;flex-direction:column;gap:10px"><div style="font-weight:600">Backup</div><div class="dim small">Everything lives only on this phone. Export a backup now and then, for example to iCloud Drive.</div><div class="row"><button class="pill light press" data-act="export">Export backup</button><button class="pill press" data-act="import">Import</button></div><input type="file" id="importFile" accept="application/json,.json" style="display:none" data-change="importFile"></div>
 <div class="gl card rise3 between"><div><div style="font-weight:600">Rest times</div><div class="dim small">${Object.keys(s.rest).length} lifts have their own rest time.</div></div><button class="pill press" data-act="resetRest">Reset</button></div>
@@ -467,8 +498,8 @@ function settingsPage() {
 }
 
 /* ---------------- Sheets ---------------- */
-function dbUsual(e) {
-  const u = unit(); const h = varHistory(e.varId).filter((x) => x.eq === 'dumbbell').slice(-3);
+function dbUsual(e, u) {
+  const h = varHistory(e.varId).filter((x) => x.eq === 'dumbbell').slice(-3);
   const counts = {}; for (const x of h) for (const s of x.sets) { const k = fmt(toU(s.w || 0, s.u, u, 'dumbbell')); counts[k] = (counts[k] || 0) + 1; }
   const best = Object.keys(counts).sort((a, b) => counts[b] - counts[a])[0];
   if (best) return +best;
@@ -476,7 +507,7 @@ function dbUsual(e) {
   return u === 'kg' ? 22.5 : 50;
 }
 function weightSheet() {
-  const sid = ui.edit.slotId; const e = entryFor(sid); const i = ui.edit.i; const u = unit(); const eq = e.eq;
+  const sid = ui.edit.slotId; const e = entryFor(sid); const i = ui.edit.i; const u = uOf(e.sets[i]); const eq = e.eq;
   const cur = num(e.sets[i].w) || 0; const b0 = base(eq, u);
   const kind = isBarEq(eq) ? 'plate' : eq === 'dumbbell' ? 'db' : 'stack';
   let incs = '';
@@ -484,19 +515,20 @@ function weightSheet() {
     const steps = u === 'kg' ? [1.25, 2.5, 5, 10, 15, 20, 25] : [2.5, 5, 10, 15, 25, 35, 45, 55]; const max = steps[steps.length - 1];
     incs = steps.map((n, k) => `<button class="inc press" data-hold="addW" data-n="${n * 2}" aria-label="${ui.neg ? 'Remove' : 'Add'} a pair of ${n} ${u} plates"><div style="flex:1;display:flex;align-items:center;justify-content:center">${plateIcon(n, Math.round(30 + 20 * Math.sqrt(n / max)), plateCol(n, u), k)}</div><span>${ui.neg ? '−' : '+'}${n}</span></button>`).join('');
   } else if (kind === 'db') {
-    const st = stepOf('dumbbell', u); let c = dbUsual(e); c = Math.max(c, st * 3);
-    incs = [-2, -1, 0, 1, 2].map((k) => c + k * st).map((n) => `<button class="inc press${Math.abs(n - cur) < 0.01 ? ' sel' : ''}" data-act="setW" data-w="${n}" aria-label="Set to ${n} ${u}"><div style="flex:1;display:flex;align-items:center;justify-content:center">${dbIcon(u === 'kg' ? n / LB : n)}</div><span>${fmt(n)}</span></button>`).join('');
+    const st = stepOf('dumbbell', u); let c = cur > 0 ? roundEq(cur, 'dumbbell', u) : dbUsual(e, u); c = Math.max(c, st * 3);
+    const stepKey = (k) => `<button class="inc press" data-hold="stepW" data-n="${k * st}" aria-label="${k < 0 ? 'Lighter' : 'Heavier'} by ${st} ${u}" style="flex:0 0 38px;width:38px;justify-content:center;font-size:15px">${k < 0 ? '−' : '+'}${st}</button>`;
+    incs = stepKey(-1) + [-2, -1, 0, 1, 2].map((k) => c + k * st).map((n) => `<button class="inc press${Math.abs(n - cur) < 0.01 ? ' sel' : ''}" data-act="setW" data-w="${n}" aria-label="Set to ${n} ${u}" style="flex:1 1 0;width:auto;min-width:0"><div style="flex:1;display:flex;align-items:center;justify-content:center;max-width:100%;overflow:hidden">${dbIcon(u === 'kg' ? n / LB : n)}</div><span>${fmt(n)}</span></button>`).join('') + stepKey(1);
   } else {
     const steps = u === 'kg' ? [1.25, 2.5, 5, 7.5, 10] : [2.5, 5, 10, 15, 20]; const ub = u === 'kg' ? 2.5 : 5;
     incs = steps.map((n) => `<button class="inc press" data-hold="addW" data-n="${n}" aria-label="${ui.neg ? 'Remove' : 'Add'} ${n} ${u}"><div style="flex:1;display:flex;align-items:center;justify-content:center">${stackIcon(n / ub)}</div><span>${ui.neg ? '−' : '+'}${n}</span></button>`).join('');
   }
   const sideList = isBarEq(eq) ? sidePlates(e.sets[i], eq, u) : [];
-  const sub = isBarEq(eq) ? (eq === 'smith' ? 'Smith bar ' : 'Bar ') + fmt(b0) + (sideList.length ? ' + ' + sideList.map(fmt).join(', ') + ' each side' : ', no plates') + ' · plates go on and off in pairs' : eq === 'dumbbell' ? 'Per dumbbell · centred on your usual' : eq === 'bw' ? 'Added weight on top of bodyweight' : 'Stack or pin weight';
+  const sub = isBarEq(eq) ? (eq === 'smith' ? 'Smith bar ' : 'Bar ') + fmt(b0) + (sideList.length ? ' + ' + sideList.map(fmt).join(', ') + ' each side' : ', no plates') + ' · plates go on and off in pairs' : eq === 'dumbbell' ? 'Per dumbbell' + (cur > 0 ? '' : ' · centred on your usual') : eq === 'bw' ? 'Added weight on top of bodyweight' : 'Stack or pin weight';
   const eqs = ['barbell', 'dumbbell', 'smith', 'cuff', 'cable', 'machine'];
   return `<div class="between" style="padding:0 4px;align-items:center"><div style="display:flex;flex-direction:column;min-width:0"><span class="small" style="font-size:12px;color:rgba(245,246,250,0.6)">Set ${i + 1} · weight (${u})</span><span class="bignum">${e.sets[i].w !== '' ? esc(e.sets[i].w) : '0'}</span><span style="font-size:12px;color:rgba(245,246,250,0.6)">${esc(sub)}</span></div>
 <div class="row" style="gap:6px;flex:none"><button class="pill ghost press" data-act="clearW" style="padding:0 12px;font-size:13px">Clear</button>${kind !== 'db' ? `<button class="pill ghost press" data-act="sign" aria-label="Switch between adding and removing" style="min-width:48px;padding:0;font-size:15px;font-weight:700;${ui.neg ? 'background:rgba(255,80,80,0.3)' : ''}">${ui.neg ? '−' : '+'}</button>` : ''}<button class="pill orange press" data-act="close" style="padding:0 18px;font-size:15px">Done</button></div></div>
 ${kind === 'plate' ? `<div style="margin:-2px 0 -4px">${barSvg('sh', e.sets[i], eq, u, true, false)}</div>` : ''}
-<div class="incrow" style="justify-content:${kind === 'plate' ? 'flex-start' : 'space-between'}">${incs}</div>
+<div class="incrow" style="justify-content:${kind === 'plate' ? 'flex-start' : 'space-between'}${kind === 'db' ? ';gap:4px' : ''}">${incs}</div>
 ${eq === 'bw' ? '' : `<div class="eqgrid">${eqs.map((k) => `<button class="eqbtn press${eq === k ? ' on' : ''}" data-act="eq" data-eq="${k}">${EQ_ICONS[k][1]}<span>${EQ_ICONS[k][0]}</span></button>`).join('')}</div>`}`;
 }
 function stepSheet(label, val, sub, holdAct, steps, doneAct, clearAct) {
@@ -586,10 +618,10 @@ function openSheet(ed) { ui.edit = ed; ui.neg = false; render(); }
 
 /* ---------------- Actions ---------------- */
 function setW(slotId, i, v) {
-  const e = entryFor(slotId); const old = e.sets[i].w;
+  const e = entryFor(slotId); const old = e.sets[i].w; const su = uOf(e.sets[i]);
   const pl = arguments[3] || null;
   e.sets[i].w = v; e.sets[i].pl = pl;
-  for (let j = i + 1; j < e.sets.length; j++) if (!e.sets[j].done && (e.sets[j].w === old || e.sets[j].w === '')) { e.sets[j].w = v; e.sets[j].pl = pl ? pl.slice() : null; }
+  for (let j = i + 1; j < e.sets.length; j++) if (!e.sets[j].done && uOf(e.sets[j]) === su && (e.sets[j].w === old || e.sets[j].w === '')) { e.sets[j].w = v; e.sets[j].pl = pl ? pl.slice() : null; }
   save();
 }
 const A = {
@@ -603,7 +635,15 @@ const A = {
   unit: (d) => {
     const to = d.i === '1' ? 'kg' : 'lb'; const from = unit(); if (to === from) return;
     S.settings.unit = to;
-    if (S.active) for (const k in S.active.entries) { const e = S.active.entries[k]; e.sets.forEach((s) => { const n = num(s.w); if (n != null) s.w = fmt(toU(n, from, to, e.eq)); }); }
+    // Logged sets keep the weight and unit they were done at; sets still to do convert to the new unit.
+    if (S.active) for (const k in S.active.entries) {
+      const e = S.active.entries[k];
+      e.sets.forEach((s) => {
+        if (s.done) { if (!s.u) s.u = from; return; }
+        const n = num(s.w); if (n != null) s.w = fmt(toU(n, s.u || from, to, e.eq));
+        delete s.u; s.pl = null;
+      });
+    }
     ui.slide = { key: 'unit', from: `translateX(${from === 'kg' ? 100 : 0}%)` }; save(); render();
   },
   variant: (d) => {
@@ -611,7 +651,7 @@ const A = {
     if (v.id === e.varId) return;
     const old = slot.vars.findIndex((x) => x.id === e.varId);
     const fresh = makeEntry(slot, v.id);
-    if (e.sets.some((s) => s.done)) { e.varId = v.id; e.eq = fresh.eq; e.sets.forEach((s, i) => { if (!s.done) s.w = fresh.sets[i].w; }); }
+    if (e.sets.some((s) => s.done)) { e.varId = v.id; e.eq = fresh.eq; e.sets.forEach((s, i) => { if (!s.done) { s.w = fresh.sets[i].w; s.pl = null; delete s.u; } }); }
     else S.active.entries[sid] = fresh;
     S.settings.slotVar[sid] = v.id; ui.slide = { key: 'var', from: `translateX(${old * 100}%)` }; save(); render();
   },
@@ -619,8 +659,9 @@ const A = {
     const sid = curSlotId(); const e = entryFor(sid); const i = +d.i; const s = e.sets[i];
     s.done = !s.done;
     if (s.done) {
-      if (s.w === '') s.w = fmt(base(e.eq, unit()));
-      if (s.r === '') { const lr = lastReps(e, i); s.r = String(lr != null ? lr : SLOTS[sid].range[0]); }
+      if (!s.u) s.u = unit();
+      if (s.w === '') s.w = fmt(base(e.eq, s.u));
+      if (s.r === '') { const lr = lastReps(e, i); s.r = String(lr != null ? lr : SLOTS[sid].range[0]); s.ar = true; }
       startRest(sid); ui.anim = { slotId: sid, i };
     }
     save(); render();
@@ -628,17 +669,17 @@ const A = {
   editW: (d) => openSheet({ kind: 'w', slotId: curSlotId(), i: +d.i }),
   editR: (d) => {
     const sid = curSlotId(); const e = entryFor(sid); const i = +d.i;
-    if (e.sets[i].r === '') { const lr = lastReps(e, i); e.sets[i].r = String(lr != null ? lr : SLOTS[sid].range[0]); save(); }
+    if (e.sets[i].r === '') { const lr = lastReps(e, i); e.sets[i].r = String(lr != null ? lr : SLOTS[sid].range[0]); }
+    delete e.sets[i].ar; save();
     openSheet({ kind: 'r', slotId: sid, i });
   },
   setW: (d) => { setW(ui.edit.slotId, ui.edit.i, fmt(+d.w)); render(); },
-  clearW: () => { const e = entryFor(ui.edit.slotId); setW(ui.edit.slotId, ui.edit.i, fmt(base(e.eq, unit()))); render(); },
-  clearR: () => { entryFor(ui.edit.slotId).sets[ui.edit.i].r = ''; save(); ui.edit = null; render(); },
+  clearW: () => { const e = entryFor(ui.edit.slotId); setW(ui.edit.slotId, ui.edit.i, fmt(base(e.eq, uOf(e.sets[ui.edit.i])))); render(); },
+  clearR: () => { const s = entryFor(ui.edit.slotId).sets[ui.edit.i]; s.r = ''; delete s.ar; save(); ui.edit = null; render(); },
   sign: () => { ui.neg = !ui.neg; render(); },
   eq: (d) => {
-    const e = entryFor(ui.edit.slotId); const k = d.eq; if (k === e.eq) return; const u = unit();
-    const ob = base(e.eq, u), nb = base(k, u);
-    e.sets.forEach((s) => { const n = num(s.w); s.w = n == null ? (nb ? fmt(nb) : '') : fmt(Math.max(nb, n - ob + nb)); });
+    const e = entryFor(ui.edit.slotId); const k = d.eq; if (k === e.eq) return;
+    e.sets.forEach((s) => { const u = uOf(s); const ob = base(e.eq, u), nb = base(k, u); const n = num(s.w); s.w = n == null ? (nb ? fmt(nb) : '') : fmt(Math.max(nb, n - ob + nb)); s.pl = null; });
     e.eq = k; S.settings.eq[e.varId] = k; save(); render();
   },
   close: () => { ui.edit = null; render(); },
@@ -651,7 +692,7 @@ const A = {
   list: () => openSheet({ kind: 'list' }),
   jump: (d) => { S.active.idx = +d.k; ui.edit = null; save(); render(); },
   skipRest: () => { if (S.active) { S.active.rest = null; save(); render(); } },
-  useSug: (d) => { const e = entryFor(curSlotId()); e.sets.forEach((s) => { if (!s.done) s.w = d.w; }); save(); render(); toast('Weights set to ' + d.w + ' ' + unit()); },
+  useSug: (d) => { const e = entryFor(curSlotId()); e.sets.forEach((s) => { if (!s.done) { s.w = d.w; s.pl = null; delete s.u; } }); save(); render(); toast('Weights set to ' + d.w + ' ' + unit()); },
   bw: () => { const l = S.bw[S.bw.length - 1]; const u = unit(); openSheet({ kind: 'bw', val: l ? Math.round(fromKg(toKg(l.w, l.u), u) * 10) / 10 : (u === 'kg' ? 75 : 165) }); },
   saveBw: () => {
     const today = new Date().toDateString();
@@ -662,7 +703,12 @@ const A = {
   session: (d) => openSheet({ kind: 'session', id: d.id }),
   delAsk: () => { ui.edit.confirm = true; render(); },
   delSession: (d) => { S.sessions = S.sessions.filter((s) => s.id !== d.id); save(); ui.edit = null; render(); toast('Workout deleted'); },
-  smith: (d) => { const u = unit(); const st = u === 'kg' ? 0.5 : 2.5; S.settings.smith[u] = Math.max(0, Math.round((+S.settings.smith[u] + st * +d.d) * 100) / 100); save(); render(); },
+  smith: (d) => {
+    const u = unit();
+    if (u === 'kg') S.settings.smithLb = Math.round(Math.max(0, smithBase('kg') + 0.5 * +d.d) / LB * 100) / 100;
+    else S.settings.smithLb = Math.max(0, smithBase('lb') + 2.5 * +d.d);
+    save(); render();
+  },
   cut: () => { const c = S.settings.cut; c.on = !c.on; if (c.on && !c.start) c.start = new Date().toISOString().slice(0, 10); save(); render(); },
   resetRest: () => { S.settings.rest = {}; save(); render(); toast('Rest times back to default'); },
   export: async () => {
@@ -675,11 +721,11 @@ const A = {
     const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 4000);
   },
   import: () => document.getElementById('importFile').click(),
-  doImport: () => { const d = ui.edit.data; const b = defaults(); S = Object.assign(b, d, { settings: Object.assign(b.settings, d.settings || {}) }); save(); ui.edit = null; go('home'); toast('Backup restored'); },
+  doImport: () => { const d = normalize(ui.edit.data); if (!d) { toast('That file is not a lift log backup'); return; } S = d; noSave = false; save(); ui.edit = null; go('home'); toast('Backup restored'); },
 };
 const HOLD = {
   addW: (n) => {
-    const e = entryFor(ui.edit.slotId); const s = e.sets[ui.edit.i]; const u = unit(); const cur = num(s.w) || 0; const b = base(e.eq, u);
+    const e = entryFor(ui.edit.slotId); const s = e.sets[ui.edit.i]; const u = uOf(s); const cur = num(s.w) || 0; const b = base(e.eq, u);
     if (!isBarEq(e.eq)) { setW(ui.edit.slotId, ui.edit.i, fmt(Math.max(b, cur + (ui.neg ? -n : n)))); return; }
     // Bar: n is the pair, so one plate of n/2 goes on or comes off each side.
     const p = n / 2; let pl = sidePlates(s, e.eq, u);
@@ -696,33 +742,46 @@ const HOLD = {
     const side = pl.reduce((a, c) => a + c, 0);
     setW(ui.edit.slotId, ui.edit.i, fmt(b + side * 2), pl);
   },
-  addR: (n) => { const s = entryFor(ui.edit.slotId).sets[ui.edit.i]; s.r = String(Math.max(0, (parseInt(s.r, 10) || 0) + n)); save(); },
+  addR: (n) => { const s = entryFor(ui.edit.slotId).sets[ui.edit.i]; s.r = String(Math.max(0, (parseInt(s.r, 10) || 0) + n)); delete s.ar; save(); },
+  stepW: (n) => { const e = entryFor(ui.edit.slotId); const s = e.sets[ui.edit.i]; const u = uOf(s); const st = stepOf('dumbbell', u); const cur = num(s.w) || 0; setW(ui.edit.slotId, ui.edit.i, fmt(Math.max(st, roundEq(cur, 'dumbbell', u) + n))); },
   addBw: (n) => { ui.edit.val = Math.max(0, Math.round((ui.edit.val + n) * 10) / 10); },
   rest: (n) => {
-    const sid = curSlotId(); const cur = restFor(sid); const nv = Math.max(15, Math.min(600, cur + n));
-    S.settings.rest[sid] = nv; const r = S.active.rest;
-    if (r && r.slotId === sid && restRemaining() > 0) { r.end += (nv - cur) * 1000; r.total = nv; }
-    save();
+    const r = S.active.rest; const rem = restRemaining();
+    if (r && rem === 0) S.active.rest = null; // rest is over: the buttons change this lift's rest time again
+    const live = S.active.rest; const sid = live ? live.slotId : curSlotId();
+    const cur = restFor(sid); S.settings.rest[sid] = Math.max(15, Math.min(600, cur + n));
+    if (live) {
+      live.end = Math.max(Date.now(), live.end + n * 1000);
+      live.total = Math.max(1, live.total + n, Math.ceil((live.end - Date.now()) / 1000));
+      live.alerted = false;
+    }
+    save(); tick();
   },
 };
 
 /* ---------------- Events ---------------- */
-document.addEventListener('pointerdown', unlockAudio, { passive: true });
+['pointerdown', 'touchend', 'click'].forEach((t) => document.addEventListener(t, unlockAudio, { passive: true, capture: true }));
 document.addEventListener('click', (ev) => {
   const el = ev.target.closest('[data-act]'); if (!el || el.disabled) return;
   const f = A[el.dataset.act]; if (f) f(el.dataset, el);
 });
 document.getElementById('scrim').addEventListener('click', () => { ui.edit = null; render(); });
-let holdT = null, holdI = null;
-function stopHold() { clearTimeout(holdT); clearInterval(holdI); holdT = holdI = null; }
+/* A hold button acts on release (a tap), or repeats while held still. A finger that moves, or a scroll, cancels it. */
+let holdT = null, holdI = null, hold = null;
+function stopHold() { clearTimeout(holdT); clearInterval(holdI); holdT = holdI = null; hold = null; }
 document.addEventListener('pointerdown', (ev) => {
-  const el = ev.target.closest('[data-hold]'); if (!el) return;
+  const el = ev.target.closest('[data-hold]'); stopHold(); if (!el) return;
   const f = HOLD[el.dataset.hold]; const n = +(el.dataset.n || el.dataset.d);
-  const fire = () => { if (!el.isConnected || (el.dataset.hold !== 'rest' && !ui.edit)) { stopHold(); return; } f(n); render(); };
-  fire(); stopHold();
-  holdT = setTimeout(() => { holdI = setInterval(fire, 110); }, 420);
+  const fire = () => { if (!el.isConnected || (el.dataset.hold !== 'rest' && !ui.edit)) { stopHold(); return false; } f(n); render(); return true; };
+  hold = { x: ev.clientX, y: ev.clientY, fire, fired: false, id: ev.pointerId };
+  holdT = setTimeout(() => { if (!hold) return; hold.fired = true; if (hold.fire()) holdI = setInterval(() => hold && hold.fire(), 110); }, 420);
 });
-['pointerup', 'pointercancel'].forEach((t) => window.addEventListener(t, stopHold, true));
+window.addEventListener('pointermove', (ev) => {
+  if (hold && ev.pointerId === hold.id && Math.hypot(ev.clientX - hold.x, ev.clientY - hold.y) > 10) stopHold();
+}, true);
+window.addEventListener('pointerup', (ev) => { if (hold && ev.pointerId === hold.id && !hold.fired) hold.fire(); stopHold(); }, true);
+window.addEventListener('pointercancel', stopHold, true);
+document.addEventListener('scroll', stopHold, true);
 window.addEventListener('blur', stopHold);
 document.addEventListener('contextmenu', (ev) => { if (ev.target.closest('[data-hold]')) ev.preventDefault(); });
 document.addEventListener('change', (ev) => {
@@ -734,15 +793,20 @@ document.addEventListener('change', (ev) => {
     const file = el.files && el.files[0]; if (!file) return;
     file.text().then((t) => {
       const d = JSON.parse(t);
-      if (!d || d.v !== 1 || !Array.isArray(d.sessions)) throw new Error('bad');
+      if (!normalize(d) || !Array.isArray(d.sessions)) throw new Error('bad');
       openSheet({ kind: 'import', data: d });
     }).catch(() => toast('That file is not a lift log backup'));
     el.value = '';
   }
 });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { tick(); if (ui.route === 'workout') render(); } });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  try { if (actx && actx.state !== 'running') actx.resume(); } catch (e) { /* ignore */ }
+  tick(); if (ui.route === 'workout') render();
+});
 
 render();
+if (loadNote) toast(loadNote);
 if ('serviceWorker' in navigator) {
   // When a new version installs, reload once so the home-screen app picks up fixes right away.
   const hadController = !!navigator.serviceWorker.controller; let reloaded = false;
